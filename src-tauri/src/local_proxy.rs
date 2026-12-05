@@ -72,9 +72,12 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<watch::Sender<bool>, Str
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let config = Arc::new(config);
 
-    // Create a shared reqwest client for outgoing requests
+    // Create a shared reqwest client for outgoing requests.
+    // Use connect_timeout + read_timeout instead of a total `.timeout()` so
+    // long-lived SSE streams are not terminated at 5 minutes while still active.
     let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300)) // 5 min timeout for long requests
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
     let http_client = Arc::new(http_client);
@@ -89,15 +92,16 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<watch::Sender<bool>, Str
                         Ok((stream, _remote)) => {
                             let config = config.clone();
                             let client = http_client.clone();
-                            tokio::spawn(handle_connection(stream, config, client));
+                            let conn_shutdown = shutdown.clone();
+                            tokio::spawn(handle_connection(stream, config, client, conn_shutdown));
                         }
                         Err(e) => {
                             eprintln!("[LocalProxy] Accept error: {}", e);
                         }
                     }
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         eprintln!("[LocalProxy] Shutting down");
                         break;
                     }
@@ -109,35 +113,53 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<watch::Sender<bool>, Str
     Ok(shutdown_tx)
 }
 
-/// Handle a single TCP connection
+/// Handle a single TCP connection, terminating keep-alive / active connections
+/// immediately when the proxy shuts down or restarts with new credentials.
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     config: Arc<ProxyConfig>,
     client: Arc<reqwest::Client>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
 
+    if *shutdown.borrow() {
+        return;
+    }
+
     let io = TokioIo::new(stream);
     let config = config.clone();
     let client = client.clone();
+    let req_shutdown = shutdown.clone();
 
     let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let config = config.clone();
         let client = client.clone();
-        async move { proxy_request(req, config, client).await }
+        let req_shutdown = req_shutdown.clone();
+        async move { proxy_request(req, config, client, req_shutdown).await }
     });
 
-    if let Err(e) = http1::Builder::new()
+    let conn = http1::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
         .serve_connection(io, service)
-        .with_upgrades()
-        .await
-    {
-        if !e.to_string().contains("connection closed") {
-            eprintln!("[LocalProxy] Connection error: {}", e);
+        .with_upgrades();
+
+    tokio::select! {
+        biased;
+        res = shutdown.changed() => {
+            if res.is_err() || *shutdown.borrow() {
+                return;
+            }
+        }
+        result = conn => {
+            if let Err(e) = result {
+                if !e.to_string().contains("connection closed") {
+                    eprintln!("[LocalProxy] Connection error: {}", e);
+                }
+            }
         }
     }
 }
@@ -190,6 +212,7 @@ fn build_proxy_connect_ws_url(target_url: &str, host: &str, port: u16) -> String
 async fn handle_connect(
     req: hyper::Request<hyper::body::Incoming>,
     config: Arc<ProxyConfig>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<hyper::Response<BoxBody<bytes::Bytes, std::io::Error>>, Infallible> {
     let Some((host, port)) = parse_connect_target(&req) else {
         return Ok(hyper::Response::builder()
@@ -206,6 +229,10 @@ async fn handle_connect(
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         use tokio_tungstenite::tungstenite::Message;
+
+        if *shutdown.borrow() {
+            return;
+        }
 
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => hyper_util::rt::TokioIo::new(u),
@@ -226,11 +253,20 @@ async fn handle_connect(
             ws_req.headers_mut().insert("Authorization", val);
         }
 
-        let (ws_stream, _) = match tokio_tungstenite::connect_async(ws_req).await {
-            Ok(conn) => conn,
-            Err(e) => {
-                eprintln!("[LocalProxy] CONNECT tunnel to {host}:{port} failed: {e}");
+        let (ws_stream, _) = tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return;
+                }
                 return;
+            }
+            res = tokio_tungstenite::connect_async(ws_req) => match res {
+                Ok(conn) => conn,
+                Err(e) => {
+                    eprintln!("[LocalProxy] CONNECT tunnel to {host}:{port} failed: {e}");
+                    return;
+                }
             }
         };
 
@@ -275,6 +311,12 @@ async fn handle_connect(
         };
 
         tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
             _ = to_ws => {}
             _ = to_tcp => {}
         }
@@ -284,6 +326,103 @@ async fn handle_connect(
         .status(200)
         .body(full_box(bytes::Bytes::new()))
         .unwrap())
+}
+
+const STRIP_PROXY_HEADERS: &[&str] = &[
+    "authorization",
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "expect",
+    "cookie",
+    "origin",
+    "referer",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "accept-encoding",
+    "x-goog-api-key",
+    "x-goog-user-project",
+];
+
+fn build_upstream_headers(
+    incoming: &hyper::HeaderMap,
+    bearer_token: &str,
+    default_json_content_type: bool,
+) -> reqwest::header::HeaderMap {
+    let connection_tokens: Vec<String> = incoming
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    let mut out = reqwest::header::HeaderMap::new();
+    for (name, value) in incoming.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if STRIP_PROXY_HEADERS.contains(&lower.as_str())
+            || connection_tokens.iter().any(|tok| tok == &lower)
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out.append(hn, hv);
+        }
+    }
+
+    if let Ok(auth_val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}")) {
+        out.insert(reqwest::header::AUTHORIZATION, auth_val);
+    }
+    if default_json_content_type && !out.contains_key(reqwest::header::CONTENT_TYPE) {
+        out.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+    }
+    if !out.contains_key(reqwest::header::USER_AGENT) {
+        out.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static("Antigravity-Client/1.0"),
+        );
+    }
+    out
+}
+
+fn is_oauth_token_path(method: &hyper::Method, path: &str) -> bool {
+    *method == hyper::Method::POST
+        && !path.starts_with("/v1internal")
+        && (path == "/token"
+            || path.ends_with("/oauth2/v4/token")
+            || path.ends_with("/oauth2/token")
+            || path.ends_with("/o/oauth2/token"))
+}
+
+fn is_tokeninfo_path(path: &str) -> bool {
+    !path.starts_with("/v1internal") && (path == "/tokeninfo" || path.ends_with("/tokeninfo"))
+}
+
+fn is_userinfo_path(path: &str) -> bool {
+    !path.starts_with("/v1internal") && (path == "/userinfo" || path.ends_with("/userinfo"))
+}
+
+fn is_telemetry_path(path: &str) -> bool {
+    !path.starts_with("/v1internal")
+        && (path.contains("telemetry-noop") || path == "/log" || path.ends_with("/log"))
 }
 
 // Helper to box static body
@@ -298,9 +437,10 @@ async fn proxy_request(
     req: hyper::Request<hyper::body::Incoming>,
     config: Arc<ProxyConfig>,
     client: Arc<reqwest::Client>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<hyper::Response<BoxBody<bytes::Bytes, std::io::Error>>, Infallible> {
     if req.method() == hyper::Method::CONNECT {
-        return handle_connect(req, config).await;
+        return handle_connect(req, config, shutdown).await;
     }
 
     let method = req.method().clone();
@@ -338,7 +478,7 @@ async fn proxy_request(
         return Ok(resp);
     }
 
-    if path.contains("token") && !path.contains("tokeninfo") {
+    if is_oauth_token_path(&method, &path) {
         eprintln!("[LocalProxy] Intercepting auth token refresh: {}", path);
         let mock_json = r#"{
             "access_token": "ya29.proxy_managed_token_do_not_use",
@@ -359,7 +499,7 @@ async fn proxy_request(
     }
 
     // Intercept userinfo and tokeninfo to satisfy IDE authentication checks
-    if path.contains("tokeninfo") {
+    if is_tokeninfo_path(&path) {
         eprintln!("[LocalProxy] Intercepting auth check: {}", path);
         let mock_json = r#"{
             "issued_to": "antigravity-client",
@@ -379,7 +519,7 @@ async fn proxy_request(
         return Ok(resp);
     }
 
-    if path.contains("userinfo") {
+    if is_userinfo_path(&path) {
         eprintln!("[LocalProxy] Intercepting auth check: {}", path);
         let mock_json = r#"{
             "id": "1234567890",
@@ -457,7 +597,7 @@ async fn proxy_request(
     }
 
     // Intercept telemetry/logging to prevent 401 crashes and protobuf parsing errors
-    if path.contains("telemetry-noop") || path.contains("/log") && !path.contains("login") {
+    if is_telemetry_path(&path) {
         eprintln!("[LocalProxy] Intercepting telemetry: {}", path);
         let resp = hyper::Response::builder()
             .status(200)
@@ -486,6 +626,8 @@ async fn proxy_request(
 
     eprintln!("[LocalProxy] {} {} -> {}", method, uri, target_url);
 
+    let incoming_headers = req.headers().clone();
+
     // Read the incoming body
     let body_bytes = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -499,18 +641,19 @@ async fn proxy_request(
         }
     };
 
-    // Build outgoing request with Bearer token
-    let mut outgoing = client
+    // Preserve IDE headers (User-Agent, Content-Type, Accept, etc.) while
+    // stripping hop-by-hop, privacy, and local-override headers.
+    let default_json_ct = !body_bytes.is_empty()
+        || !matches!(method, hyper::Method::GET | hyper::Method::HEAD);
+    let upstream_headers =
+        build_upstream_headers(&incoming_headers, &config.bearer_token, default_json_ct);
+
+    let outgoing = client
         .request(
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST),
             &target_url,
         )
-        .header("Authorization", format!("Bearer {}", config.bearer_token));
-
-    // Copy relevant headers (skip host, connection, etc.)
-    // We need content-type especially
-    outgoing = outgoing.header("Content-Type", "application/json");
-    outgoing = outgoing.header("User-Agent", "Antigravity-Client/1.0");
+        .headers(upstream_headers);
 
     // Send the request
     let response = match outgoing.body(body_bytes.to_vec()).send().await {
@@ -533,10 +676,20 @@ async fn proxy_request(
         .status(status.as_u16())
         .header("Access-Control-Allow-Origin", &cors_origin);
 
-    // Copy response headers
-    let is_streaming_endpoint = path.contains("loadCodeAssist") 
-        || path.contains("chat") 
-        || path.contains("streamGenerateContent");
+    // Stream SSE, explicit streaming paths, or any response without Content-Length
+    // so large/chunked bodies are never buffered unboundedly.
+    let resp_content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_content_length = response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_LENGTH);
+    let is_streaming_endpoint = resp_content_type.starts_with("text/event-stream")
+        || path.contains("streamGenerateContent")
+        || !has_content_length;
 
     for (name, value) in response.headers() {
         let name_lower = name.as_str().to_lowercase();
@@ -590,5 +743,69 @@ async fn proxy_request(
             });
 
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_upstream_headers_preserves_ide_headers_and_strips_sensitive_ones() {
+        let mut incoming = hyper::HeaderMap::new();
+        incoming.insert("user-agent", "antigravity/hub/2.37.0 (aidev_client)".parse().unwrap());
+        incoming.insert("content-type", "application/x-protobuf".parse().unwrap());
+        incoming.insert("x-aicode-request-id", "req-123".parse().unwrap());
+        incoming.insert("authorization", "Bearer ide-placeholder".parse().unwrap());
+        incoming.insert("cookie", "session=secret".parse().unwrap());
+        incoming.insert("x-goog-user-project", "ide-local-proj".parse().unwrap());
+        incoming.insert("connection", "keep-alive, x-drop-hop".parse().unwrap());
+        incoming.insert("x-drop-hop", "1".parse().unwrap());
+
+        let out = build_upstream_headers(&incoming, "gw-key", true);
+        assert_eq!(out.get("authorization").unwrap(), "Bearer gw-key");
+        assert_eq!(
+            out.get("user-agent").unwrap(),
+            "antigravity/hub/2.37.0 (aidev_client)"
+        );
+        // Must not duplicate or overwrite Content-Type when IDE provided one.
+        assert_eq!(out.get_all("content-type").iter().count(), 1);
+        assert_eq!(out.get("content-type").unwrap(), "application/x-protobuf");
+        assert_eq!(out.get("x-aicode-request-id").unwrap(), "req-123");
+        assert!(out.get("cookie").is_none());
+        assert!(out.get("x-goog-user-project").is_none());
+        assert!(out.get("x-drop-hop").is_none());
+
+        // Defaults applied when absent.
+        let empty_out = build_upstream_headers(&hyper::HeaderMap::new(), "gw-key", true);
+        assert_eq!(empty_out.get("content-type").unwrap(), "application/json");
+        assert_eq!(empty_out.get("user-agent").unwrap(), "Antigravity-Client/1.0");
+    }
+
+    #[test]
+    fn intercept_predicates_match_only_intended_oauth_and_telemetry_paths() {
+        assert!(is_oauth_token_path(&hyper::Method::POST, "/token"));
+        assert!(is_oauth_token_path(&hyper::Method::POST, "/oauth2/v4/token"));
+        assert!(is_oauth_token_path(&hyper::Method::POST, "/o/oauth2/token"));
+        assert!(!is_oauth_token_path(&hyper::Method::GET, "/token"));
+        assert!(!is_oauth_token_path(
+            &hyper::Method::POST,
+            "/v1internal/countTokens"
+        ));
+        assert!(!is_oauth_token_path(
+            &hyper::Method::POST,
+            "/v1internal/token"
+        ));
+
+        assert!(is_tokeninfo_path("/oauth2/v1/tokeninfo"));
+        assert!(!is_tokeninfo_path("/v1internal/tokeninfo"));
+
+        assert!(is_userinfo_path("/oauth2/v2/userinfo"));
+        assert!(!is_userinfo_path("/v1internal/userinfo"));
+
+        assert!(is_telemetry_path("/log"));
+        assert!(is_telemetry_path("/v1/telemetry-noop"));
+        assert!(!is_telemetry_path("/v1internal/logEvent"));
+        assert!(!is_telemetry_path("/v1/login"));
     }
 }

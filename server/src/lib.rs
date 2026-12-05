@@ -44,8 +44,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        let connect_timeout =
+            std::time::Duration::from_secs(config.upstream.connect_timeout_secs);
         let mut builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(config.upstream.connect_timeout_secs))
+            .connect_timeout(connect_timeout)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .tcp_nodelay(true);
         if !config.upstream.user_agent.is_empty() {
@@ -54,10 +56,20 @@ impl AppState {
         let http = builder
             .build()
             .expect("failed to build reqwest client");
+        // Dedicated client for Google OAuth token refreshes (`oauth2.googleapis.com`)
+        // so OAuth calls use standard Go HTTP client identity rather than the
+        // Cloud Code Antigravity Hub User-Agent.
+        let oauth_http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .user_agent("Go-http-client/2.0")
+            .build()
+            .expect("failed to build oauth reqwest client");
         let credit_overages = load_persisted_overages(config.server.state_file.as_str());
         let max_workers_per_key = config.tunnel.max_workers_per_key;
         let config = Arc::new(config);
-        let oauth = Arc::new(oauth::OAuthManager::new(&config, http.clone()));
+        let oauth = Arc::new(oauth::OAuthManager::new(&config, oauth_http));
         // Proactive token refresh: tokens within this window of expiry are renewed.
         let skew = std::time::Duration::from_secs(config.google.refresh_skew_secs);
         oauth.clone().spawn_background_refresh(skew);

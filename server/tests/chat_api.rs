@@ -18,12 +18,23 @@ use tokio::net::TcpListener;
 #[derive(Default)]
 struct Mock {
     projects: AtomicUsize,
+    models_fetches: AtomicUsize,
+    reject_extended_metadata: std::sync::atomic::AtomicBool,
+    token_user_agents: Mutex<Vec<String>>,
+    model_request_bodies: Mutex<Vec<Value>>,
     discoveries: Mutex<Vec<(String, Value)>>,
     requests: Mutex<Vec<(String, String, Value)>>,
     stream_release: tokio::sync::Notify,
 }
 
-async fn token(req: Request) -> Json<Value> {
+async fn token(State(mock): State<Arc<Mock>>, req: Request) -> Json<Value> {
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    mock.token_user_agents.lock().unwrap().push(ua);
     let body = to_bytes(req.into_body(), 4096).await.unwrap();
     let form = String::from_utf8_lossy(&body);
     let suffix = if form.contains("refresh_token=refresh-a") {
@@ -60,6 +71,15 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
             .lock()
             .unwrap()
             .push((user_agent, body.clone()));
+        if mock.reject_extended_metadata.load(Ordering::SeqCst)
+            && body["metadata"].as_object().is_some_and(|m| m.len() > 1)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": "Unknown name in metadata" } })),
+            )
+                .into_response();
+        }
         let project = match authorization.as_str() {
             "Bearer token-a" => "project-a",
             "Bearer token-b" => "project-b",
@@ -72,6 +92,8 @@ async fn upstream(State(mock): State<Arc<Mock>>, req: Request) -> Response {
     }
 
     if path == "/v1internal:fetchAvailableModels" {
+        mock.models_fetches.fetch_add(1, Ordering::SeqCst);
+        mock.model_request_bodies.lock().unwrap().push(body.clone());
         return Json(json!({
             "models": {
                 "claude-opus-5-5-low": { "displayName": "Claude Opus 5.5 (Low)" },
@@ -256,18 +278,55 @@ async fn nonstream_chat_discovers_and_caches_project() {
     assert!(
         discoveries[0]
             .0
-            .starts_with("antigravity/hub/2.35.0 ")
+            .starts_with("antigravity/hub/2.37.0 ")
     );
     assert_eq!(
         discoveries[0].1,
-        json!({ "metadata": { "ideType": "ANTIGRAVITY" } })
+        json!({
+            "metadata": {
+                "ideType": "ANTIGRAVITY",
+                "ideVersion": "2.37.0",
+                "platform": "WINDOWS_AMD64",
+                "pluginType": "GEMINI",
+                "ideName": "antigravity"
+            }
+        })
     );
     drop(discoveries);
+    let token_uas = mock.token_user_agents.lock().unwrap();
+    assert!(!token_uas.is_empty());
+    assert!(
+        token_uas.iter().all(|ua| ua == "Go-http-client/2.0"),
+        "OAuth token endpoint must use Go-http-client/2.0, got {token_uas:?}"
+    );
+    drop(token_uas);
+    // fetchAvailableModels receives the discovered project ID and is cached across turns.
+    assert_eq!(mock.models_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock.model_request_bodies.lock().unwrap()[0],
+        json!({ "project": "project-main" })
+    );
     let captured = mock.requests.lock().unwrap();
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0].0, "/v1internal:generateContent");
     assert_eq!(captured[0].1, "Bearer token-main");
     assert_eq!(captured[0].2["project"], "project-main");
+    let req_id_0 = captured[0].2["requestId"].as_str().unwrap();
+    let req_id_1 = captured[1].2["requestId"].as_str().unwrap();
+    assert_ne!(req_id_0, req_id_1, "each request must carry a unique requestId");
+    let parts_0: Vec<&str> = req_id_0.split('/').collect();
+    let parts_1: Vec<&str> = req_id_1.split('/').collect();
+    assert_eq!(parts_0.len(), 2);
+    assert_eq!(parts_0[0], parts_1[0], "conversation UUID prefix must match across turns");
+    assert_eq!(captured[0].2["userPromptId"].as_str().unwrap().len(), 36);
+    assert!(
+        captured[0].2["request"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .parse::<i64>()
+            .is_ok(),
+        "sessionId must be signed base-10 int64"
+    );
     assert_eq!(
         captured[0].2["request"]["contents"][0]["parts"][0]["text"],
         "Hello"
@@ -735,4 +794,50 @@ async fn gemini_injects_skip_thought_signature_on_unsigned_tool_calls_only() {
     let c_contents = captured[1].2["request"]["contents"].as_array().unwrap();
     let c_turn1_parts = c_contents[1]["parts"].as_array().unwrap();
     assert!(c_turn1_parts[1].get("thoughtSignature").is_none());
+}
+
+#[tokio::test]
+async fn load_code_assist_falls_back_to_minimal_metadata_on_400_and_refresh_debounces() {
+    let (gateway, mock) = setup(true, "").await;
+    mock.reject_extended_metadata.store(true, Ordering::SeqCst);
+    let client = reqwest::Client::new();
+
+    let body = json!({
+        "model": "gemini-3-flash",
+        "messages": [{ "role": "user", "content": "Hi" }]
+    });
+    let resp = request(&client, &gateway, body).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // First attempt sent extended metadata (400), second fell back to minimal metadata.
+    let discoveries = mock.discoveries.lock().unwrap();
+    assert_eq!(discoveries.len(), 2);
+    assert!(discoveries[0].1["metadata"]["ideVersion"].is_string());
+    assert_eq!(
+        discoveries[1].1,
+        json!({ "metadata": { "ideType": "ANTIGRAVITY" } })
+    );
+    drop(discoveries);
+
+    // Rapid back-to-back `?refresh=1` calls within 10s debounce window reuse cached models.
+    let before = mock.models_fetches.load(Ordering::SeqCst);
+    let m1 = client
+        .get(format!("{gateway}/v1/models?refresh=1"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m1.status(), StatusCode::OK);
+    let q1 = client
+        .get(format!("{gateway}/v1/quota?refresh=1"))
+        .bearer_auth("gateway-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q1.status(), StatusCode::OK);
+    assert_eq!(
+        mock.models_fetches.load(Ordering::SeqCst),
+        before,
+        "refresh=1 within 10s must reuse fresh models cache without extra upstream calls"
+    );
 }

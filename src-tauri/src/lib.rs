@@ -4,11 +4,16 @@ pub mod dns;
 pub mod tunnel;
 pub mod process_utils;
 
-use std::sync::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 
-// Global proxy shutdown handle
-static PROXY_SHUTDOWN: Mutex<Option<watch::Sender<bool>>> = Mutex::new(None);
+struct ActiveProxy {
+    shutdown: watch::Sender<bool>,
+    base_url: String,
+    token: String,
+}
+
+// Global async-serialized proxy lifecycle state (guards check -> stop -> start -> publish)
+static PROXY_STATE: Mutex<Option<ActiveProxy>> = Mutex::const_new(None);
 static PROXY_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[allow(dead_code)]
 static PROXY_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -47,34 +52,58 @@ async fn inject_token_and_start_ide(
     custom_exe_path: Option<String>,
     custom_db_path: Option<String>,
 ) -> Result<String, String> {
-    let base_url = proxy_url.trim_end_matches("/v1").to_string();
+    let token = token.trim().to_string();
+    let base_url = proxy_url
+        .trim()
+        .trim_end_matches('/')
+        .strip_suffix("/v1")
+        .unwrap_or_else(|| proxy_url.trim().trim_end_matches('/'))
+        .to_string();
 
-    // 1. Ensure local proxy on port 8047 is active (Singleton).
-    // If it's already running, reuse it so IDE, 2.0, and CLI can all share port 8047
-    if !PROXY_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
-        eprintln!("[Client] Starting local proxy on :8047 -> {}", base_url);
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err(format!("Invalid server URL: {}", base_url));
+    }
 
-        let config = local_proxy::ProxyConfig {
-            listen_port: 8047,
-            target_url: base_url.clone(),
-            bearer_token: token.clone(),
-        };
+    // 1. Serialize check -> stop -> start -> publish under PROXY_STATE so
+    // concurrent start/stop calls cannot race or orphan shutdown senders.
+    {
+        let mut guard = PROXY_STATE.lock().await;
+        let matches_active = guard
+            .as_ref()
+            .is_some_and(|p| p.base_url == base_url && p.token == token);
+        if matches_active {
+            eprintln!("[Client] Local proxy already running on :8047 with matching config, reusing");
+        } else {
+            if let Some(old) = guard.take() {
+                eprintln!("[Client] Server URL or token changed, restarting local proxy on :8047");
+                let _ = old.shutdown.send(true);
+                PROXY_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            eprintln!("[Client] Starting local proxy on :8047 -> {}", base_url);
 
-        let shutdown_tx = local_proxy::start_proxy(config)
-            .await
-            .map_err(|e| format!("Failed to start local proxy: {}", e))?;
+            let config = local_proxy::ProxyConfig {
+                listen_port: 8047,
+                target_url: base_url.clone(),
+                bearer_token: token.clone(),
+            };
 
-        if let Ok(mut guard) = PROXY_SHUTDOWN.lock() {
-            *guard = Some(shutdown_tx);
+            let shutdown_tx = local_proxy::start_proxy(config)
+                .await
+                .map_err(|e| format!("Failed to start local proxy: {}", e))?;
+            let tunnel_shutdown_rx = shutdown_tx.subscribe();
+
+            *guard = Some(ActiveProxy {
+                shutdown: shutdown_tx,
+                base_url: base_url.clone(),
+                token: token.clone(),
+            });
+            PROXY_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("[Client] Local proxy started successfully on :8047");
+
+            // Start reverse tunnel connection to Gateway (shares shutdown signal with proxy)
+            eprintln!("[Client] Starting reverse tunnel connection to Gateway...");
+            crate::tunnel::start_tunnel_worker(base_url.clone(), token.clone(), tunnel_shutdown_rx).await;
         }
-        PROXY_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
-        eprintln!("[Client] Local proxy started successfully on :8047");
-
-        // Start reverse tunnel connection to Gateway
-        eprintln!("[Client] Starting reverse tunnel connection to Gateway...");
-        crate::tunnel::start_tunnel_worker(base_url.clone(), token.clone()).await;
-    } else {
-        eprintln!("[Client] Local proxy already running on :8047, reusing existing instance");
     }
 
     // 2. Launch requested tool(s)
@@ -90,8 +119,8 @@ async fn inject_token_and_start_ide(
 }
 
 #[tauri::command]
-fn stop_proxy() -> Result<String, String> {
-    stop_existing_proxy();
+async fn stop_proxy() -> Result<String, String> {
+    stop_existing_proxy().await;
     restore_original_state_all();
     Ok("Proxy stopped and original state restored".to_string())
 }
@@ -101,21 +130,20 @@ fn get_proxy_status() -> bool {
     PROXY_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-fn stop_existing_proxy() {
-    if let Ok(mut guard) = PROXY_SHUTDOWN.lock() {
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(true);
-            eprintln!("[Client] Sent proxy shutdown signal");
-        }
+async fn stop_existing_proxy() {
+    let mut guard = PROXY_STATE.lock().await;
+    if let Some(active) = guard.take() {
+        let _ = active.shutdown.send(true);
+        eprintln!("[Client] Sent proxy and tunnel shutdown signal");
     }
     PROXY_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[allow(dead_code)]
-fn stop_proxy_for_session(session_id: u64) {
+async fn stop_proxy_for_session(session_id: u64) {
     let current = PROXY_SESSION_ID.load(std::sync::atomic::Ordering::SeqCst);
     if current == session_id {
-        stop_existing_proxy();
+        stop_existing_proxy().await;
     }
 }
 

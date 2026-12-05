@@ -113,6 +113,7 @@ pub fn authenticate(config: &Config, headers: &HeaderMap, uri: &Uri) -> Result<K
 }
 
 /// Axum extractor injecting the authenticated key into protected handlers.
+#[derive(Clone)]
 pub struct AuthenticatedKey(pub KeyConfig);
 
 impl FromRequestParts<crate::AppState> for AuthenticatedKey {

@@ -1,33 +1,90 @@
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-use futures_util::{StreamExt, SinkExt};
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::connect_async;
 
-pub async fn start_tunnel_worker(server_url: String, token: String) {
+fn build_tunnel_ws_url(server_url: &str) -> Result<String, String> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err(format!("unsupported server URL scheme: {server_url}"));
+    };
+    Ok(format!("{ws_base}/v1/tunnel"))
+}
+
+fn is_permanent_reject(err: &WsError) -> bool {
+    matches!(err, WsError::Http(resp) if matches!(resp.status().as_u16(), 401 | 403 | 404))
+}
+
+pub async fn start_tunnel_worker(
+    server_url: String,
+    token: String,
+    shutdown_rx: watch::Receiver<bool>,
+) {
     eprintln!("[Tunnel] Initializing tunnel worker pool");
     for _ in 0..12 {
         let url = server_url.clone();
         let tok = token.clone();
+        let rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            tunnel_loop(url, tok).await;
+            tunnel_loop(url, tok, rx).await;
         });
     }
 }
 
-async fn tunnel_loop(server_url: String, token: String) {
-    let ws_url = server_url.replace("http://", "ws://").replace("https://", "wss://");
-    let ws_url = format!("{}/v1/tunnel?token={}", ws_url, token);
+async fn tunnel_loop(server_url: String, token: String, mut shutdown_rx: watch::Receiver<bool>) {
+    let ws_url = match build_tunnel_ws_url(&server_url) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[Tunnel] {e}");
+            return;
+        }
+    };
+    let auth_header: tokio_tungstenite::tungstenite::http::HeaderValue =
+        match format!("Bearer {}", token.trim()).parse() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[Tunnel] Invalid bearer token characters: {e}");
+                return;
+            }
+        };
 
     loop {
-        let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url.clone()).unwrap();
-        request.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut request = match ws_url.as_str().into_client_request() {
+            Ok(req) => req,
+            Err(e) => {
+                eprintln!("[Tunnel] Invalid WebSocket request for {ws_url}: {e}");
+                return;
+            }
+        };
+        request.headers_mut().insert("Authorization", auth_header.clone());
         request.headers_mut().insert(
             "User-Agent",
-            "Antigravity-Client/1.0".parse().unwrap(),
+            "Antigravity-Client/1.0".parse().expect("valid static header"),
         );
-        match connect_async(request).await {
+
+        let connect_result = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = connect_async(request) => res,
+        };
+
+        match connect_result {
             Ok((ws_stream, _)) => {
                 eprintln!("[Tunnel] Connected to Gateway WebSocket");
                 let (mut write, mut read) = ws_stream.split();
@@ -36,9 +93,16 @@ async fn tunnel_loop(server_url: String, token: String) {
                 let mut command_received = None;
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
                 interval.tick().await; // Consume the first immediate tick
-                
+
                 loop {
                     tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                let _ = write.send(Message::Close(None)).await;
+                                return;
+                            }
+                        }
                         msg = read.next() => {
                             match msg {
                                 Some(Ok(Message::Text(cmd))) => {
@@ -102,7 +166,7 @@ async fn tunnel_loop(server_url: String, token: String) {
 
                                     // Bridge WS and TCP
                                     let (mut target_read, mut target_write) = target_stream.into_split();
-                                    
+
                                     let mut ws_to_tcp = tokio::spawn(async move {
                                         while let Some(Ok(Message::Binary(data))) = read.next().await {
                                             if target_write.write_all(&data).await.is_err() {
@@ -127,8 +191,19 @@ async fn tunnel_loop(server_url: String, token: String) {
                                     });
 
                                     tokio::select! {
-                                        _ = &mut ws_to_tcp => {},
-                                        _ = &mut tcp_to_ws => {},
+                                        _ = &mut ws_to_tcp => {
+                                            tcp_to_ws.abort();
+                                        }
+                                        _ = &mut tcp_to_ws => {
+                                            ws_to_tcp.abort();
+                                        }
+                                        res = shutdown_rx.changed() => {
+                                            if res.is_err() || *shutdown_rx.borrow() {
+                                                ws_to_tcp.abort();
+                                                tcp_to_ws.abort();
+                                                return;
+                                            }
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -142,9 +217,95 @@ async fn tunnel_loop(server_url: String, token: String) {
                 }
             }
             Err(e) => {
+                if is_permanent_reject(&e) {
+                    eprintln!("[Tunnel] Server rejected tunnel worker ({e}); stopping worker");
+                    return;
+                }
                 eprintln!("[Tunnel] Failed to connect: {}. Retrying in 5s...", e);
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_tunnel_ws_url_strips_slash_and_omits_query_token() {
+        assert_eq!(
+            build_tunnel_ws_url("https://example.com/").unwrap(),
+            "wss://example.com/v1/tunnel"
+        );
+        assert_eq!(
+            build_tunnel_ws_url("http://127.0.0.1:8045").unwrap(),
+            "ws://127.0.0.1:8045/v1/tunnel"
+        );
+        assert!(build_tunnel_ws_url("ftp://example.com").is_err());
+        assert!(build_tunnel_ws_url("").is_err());
+    }
+
+    #[tokio::test]
+    async fn tunnel_loop_exits_on_shutdown_and_permanent_http_reject() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Immediate shutdown exits cleanly without connecting.
+        let (tx, rx) = watch::channel(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tunnel_loop("http://127.0.0.1:1".to_string(), "tok".to_string(), rx),
+        )
+        .await
+        .expect("should exit immediately when already shut down");
+        drop(tx);
+
+        // 2. HTTP 404 (tunnel disabled on server) stops worker cleanly and sends Bearer header, not ?token=.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\n\r\ntunnel disabled")
+                .await;
+            req
+        });
+
+        let (_tx2, rx2) = watch::channel(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tunnel_loop(format!("http://{addr}"), "secret-key".to_string(), rx2),
+        )
+        .await
+        .expect("404 must terminate worker without retrying");
+
+        let captured_req = server_task.await.unwrap();
+        assert!(
+            captured_req.starts_with("GET /v1/tunnel HTTP/1.1"),
+            "token must not appear in URL query: {captured_req}"
+        );
+        assert!(
+            !captured_req.contains("?token="),
+            "query token leaked: {captured_req}"
+        );
+        assert!(
+            captured_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-key"),
+            "missing Bearer header: {captured_req}"
+        );
     }
 }

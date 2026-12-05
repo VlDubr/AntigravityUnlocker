@@ -24,8 +24,8 @@ use crate::upstream::{
 use crate::AppState;
 
 /// Client headers never forwarded upstream: credentials, connection-control,
-/// proxy/provenance, and headers reqwest must own (content-length,
-/// transfer-encoding, accept-encoding).
+/// proxy/provenance, client-local cookies/origin/quota overrides, and headers
+/// reqwest must own (content-length, transfer-encoding, accept-encoding).
 const STRIP_REQUEST_HEADERS: &[&str] = &[
     "authorization",
     "host",
@@ -33,17 +33,26 @@ const STRIP_REQUEST_HEADERS: &[&str] = &[
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
+    "proxy-connection",
     "te",
     "trailer",
     "transfer-encoding",
     "upgrade",
     "content-length",
+    "expect",
+    "cookie",
+    "origin",
+    "referer",
     "forwarded",
     "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
     "x-real-ip",
     "cf-connecting-ip",
     "true-client-ip",
     "accept-encoding",
+    "x-goog-api-key",
+    "x-goog-user-project",
 ];
 
 /// Response headers never forwarded downstream: hop-by-hop, framing
@@ -90,7 +99,7 @@ pub async fn forward(
         .await
         .map_err(|e| AppError::BadRequest(format!("failed to read request body: {e}")))?;
 
-    let base_headers = build_forward_headers(&state, &parts.headers, &normalized, query.as_deref());
+    let base_headers = build_forward_headers(&state, &parts.headers);
 
     let method =
         reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).map_err(|_| {
@@ -153,21 +162,39 @@ fn path_is_forwardable(path: &str, passthrough_unknown_v1: bool) -> bool {
     passthrough_unknown_v1 && path.starts_with("/v1/")
 }
 
-/// Copy client headers, dropping hop-by-hop/privacy headers, then apply
-/// upstream overrides (user agent, configured extras, SSE accept).
-fn build_forward_headers(
-    state: &AppState,
-    incoming: &HeaderMap,
-    normalized_path: &str,
-    query: Option<&str>,
-) -> HeaderMap {
+/// Copy client headers, dropping hop-by-hop (including any named in
+/// `Connection:`), privacy, and local-override headers, then apply upstream
+/// overrides (user agent and configured extras).
+fn build_forward_headers(state: &AppState, incoming: &HeaderMap) -> HeaderMap {
+    let connection_tokens: Vec<String> = incoming
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
     let mut out = HeaderMap::new();
     for (name, value) in incoming.iter() {
-        if !STRIP_REQUEST_HEADERS.contains(&name.as_str()) {
-            out.append(name.clone(), value.clone());
+        let lower = name.as_str();
+        if STRIP_REQUEST_HEADERS.contains(&lower)
+            || connection_tokens.iter().any(|tok| tok == lower)
+        {
+            continue;
         }
+        out.append(name.clone(), value.clone());
     }
-    if !state.config.upstream.user_agent.is_empty() {
+
+    let keep_client_ua = state.config.upstream.preserve_client_user_agent
+        && incoming
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| {
+                ua.len() >= "antigravity/".len()
+                    && ua[.."antigravity/".len()].eq_ignore_ascii_case("antigravity/")
+            });
+    if !keep_client_ua && !state.config.upstream.user_agent.is_empty() {
         out.insert(
             header::USER_AGENT,
             HeaderValue::from_str(&state.config.upstream.user_agent)
@@ -183,11 +210,6 @@ fn build_forward_headers(
                 tracing::warn!(name = %name, "ignoring invalid upstream extra_header");
             }
         }
-    }
-    let wants_sse = query.is_some_and(|q| q.split('&').any(|p| p == "alt=sse"))
-        || normalized_path.contains("streamGenerateContent");
-    if wants_sse && !out.contains_key(header::ACCEPT) {
-        out.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
     }
     out
 }
@@ -234,9 +256,7 @@ fn build_client_response(resp: reqwest::Response, normalized_path: &str) -> Resp
         }
     }
     let is_stream = content_type.starts_with("text/event-stream")
-        || normalized_path.contains("streamGenerateContent")
-        || normalized_path.contains("loadCodeAssist")
-        || normalized_path.contains("chat");
+        || normalized_path.contains("streamGenerateContent");
     if is_stream {
         out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         out.insert(
@@ -318,52 +338,75 @@ mod tests {
         incoming.insert("x-real-ip", "5.6.7.8".parse().unwrap());
         incoming.insert("forwarded", "for=x".parse().unwrap());
         incoming.insert("authorization", "Bearer client-key".parse().unwrap());
-        incoming.insert("connection", "close".parse().unwrap());
+        incoming.insert("connection", "close, x-custom-hop".parse().unwrap());
+        incoming.insert("x-custom-hop", "drop-me".parse().unwrap());
         incoming.insert("content-length", "12".parse().unwrap());
         incoming.insert("accept-encoding", "gzip".parse().unwrap());
+        incoming.insert("cookie", "sid=abc".parse().unwrap());
+        incoming.insert("origin", "http://localhost".parse().unwrap());
+        incoming.insert("x-goog-user-project", "foreign-proj".parse().unwrap());
         incoming.insert("x-api-version", "7".parse().unwrap());
-        let out = build_forward_headers(&state, &incoming, "/v1internal:x", None);
+        let out = build_forward_headers(&state, &incoming);
         assert!(out.get("x-forwarded-for").is_none());
         assert!(out.get("x-real-ip").is_none());
         assert!(out.get("forwarded").is_none());
         assert!(out.get("authorization").is_none());
         assert!(out.get("connection").is_none());
+        assert!(out.get("x-custom-hop").is_none());
         assert!(out.get("content-length").is_none());
         assert!(out.get("accept-encoding").is_none());
+        assert!(out.get("cookie").is_none());
+        assert!(out.get("origin").is_none());
+        assert!(out.get("x-goog-user-project").is_none());
         assert_eq!(out.get("x-api-version").unwrap(), "7");
     }
 
     #[tokio::test]
-    async fn user_agent_override_and_passthrough() {
-        let state = cfg("antigravity/2.0", &[]);
+    async fn user_agent_override_and_preserve_flag() {
+        let state = cfg("antigravity/hub/2.37.0 (aidev_client; os_type=windows; arch=amd64)", &[]);
         let mut incoming = HeaderMap::new();
-        incoming.insert("user-agent", "IDE/1.0".parse().unwrap());
-        let out = build_forward_headers(&state, &incoming, "/v1internal:x", None);
-        assert_eq!(out.get("user-agent").unwrap(), "antigravity/2.0");
+        incoming.insert("user-agent", "antigravity/hub/2.38.0 (aidev_client)".parse().unwrap());
+        // Default preserve_client_user_agent = false: static config UA wins.
+        let out = build_forward_headers(&state, &incoming);
+        assert_eq!(
+            out.get("user-agent").unwrap(),
+            "antigravity/hub/2.37.0 (aidev_client; os_type=windows; arch=amd64)"
+        );
 
+        // When preserve_client_user_agent = true, incoming antigravity/* UA is kept.
+        let mut preserve_cfg = crate::config::Config::default();
+        preserve_cfg.upstream.user_agent = "antigravity/hub/2.37.0".to_string();
+        preserve_cfg.upstream.preserve_client_user_agent = true;
+        let preserve_state = AppState::new(preserve_cfg);
+        let out = build_forward_headers(&preserve_state, &incoming);
+        assert_eq!(
+            out.get("user-agent").unwrap(),
+            "antigravity/hub/2.38.0 (aidev_client)"
+        );
+
+        // Non-antigravity UA still gets replaced even when preserve flag is true.
+        incoming.insert("user-agent", "curl/8.0".parse().unwrap());
+        let out = build_forward_headers(&preserve_state, &incoming);
+        assert_eq!(out.get("user-agent").unwrap(), "antigravity/hub/2.37.0");
+
+        // Empty configured UA passes client UA through.
         let state = cfg("", &[]);
-        let out = build_forward_headers(&state, &incoming, "/v1internal:x", None);
+        incoming.insert("user-agent", "IDE/1.0".parse().unwrap());
+        let out = build_forward_headers(&state, &incoming);
         assert_eq!(out.get("user-agent").unwrap(), "IDE/1.0");
     }
 
     #[tokio::test]
-    async fn extra_headers_injected_and_sse_accept() {
+    async fn extra_headers_injected_and_accept_not_forced() {
         let state = cfg("", &[("x-goog-user-project", "proj-1")]);
-        let out = build_forward_headers(&state, &HeaderMap::new(), "/v1internal:streamGenerateContent", None);
+        let out = build_forward_headers(&state, &HeaderMap::new());
         assert_eq!(out.get("x-goog-user-project").unwrap(), "proj-1");
-        assert_eq!(out.get("accept").unwrap(), "text/event-stream");
+        // ccpahttp does not force Accept: text/event-stream; only pass through if sent.
+        assert!(out.get("accept").is_none());
 
-        let out = build_forward_headers(&state, &HeaderMap::new(), "/v1internal:x", Some("alt=sse"));
-        assert_eq!(out.get("accept").unwrap(), "text/event-stream");
-
-        // Explicit client accept wins.
         let mut incoming = HeaderMap::new();
         incoming.insert("accept", "application/json".parse().unwrap());
-        let out = build_forward_headers(&state, &incoming, "/v1internal:streamGenerateContent", None);
+        let out = build_forward_headers(&state, &incoming);
         assert_eq!(out.get("accept").unwrap(), "application/json");
-
-        // Non-stream path gets no accept injection.
-        let out = build_forward_headers(&state, &HeaderMap::new(), "/v1internal/loadCodeAssist", None);
-        assert!(out.get("accept").is_none());
     }
 }

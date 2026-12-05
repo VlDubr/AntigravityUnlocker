@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-const MODELS_CACHE_TTL: Duration = Duration::from_secs(15);
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Canonical ordering of reasoning effort tiers from lowest to highest.
 const EFFORT_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
@@ -116,32 +116,53 @@ pub async fn models(
 }
 
 /// Fetch raw upstream models from `/v1internal:fetchAvailableModels` with a
-/// short per-account cache. Pass `force_refresh = true` to bypass a fresh cache.
+/// per-account cache (default 300s TTL for model discovery / chat routing).
+/// Pass `force_refresh = true` to bypass a cache older than 10s.
 pub(crate) async fn fetch_raw_upstream_models(
     state: &AppState,
     auth: &AuthenticatedKey,
+    force_refresh: bool,
+) -> Option<Vec<Value>> {
+    fetch_raw_upstream_models_with_max_age(state, auth, MODELS_CACHE_TTL, force_refresh).await
+}
+
+/// Like [`fetch_raw_upstream_models`], but lets callers specify `max_age`
+/// (e.g. 60s for `/v1/quota`, 300s for `/v1/models` and chat routing) while
+/// sharing one per-account cache. Returns stale cached data on any upstream
+/// failure or timeout.
+pub(crate) async fn fetch_raw_upstream_models_with_max_age(
+    state: &AppState,
+    auth: &AuthenticatedKey,
+    max_age: Duration,
     force_refresh: bool,
 ) -> Option<Vec<Value>> {
     if state.config.google.accounts.is_empty() {
         return None;
     }
 
-    let account_id = match state
-        .oauth
-        .get_token_with_generation(&auth.0.account_id)
-        .await
-    {
-        Ok((_, _, id)) => id,
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to resolve OAuth account for /v1/models");
-            return None;
+    let account_id = if auth.0.account_id == "*" {
+        match state
+            .oauth
+            .get_token_with_generation(&auth.0.account_id)
+            .await
+        {
+            Ok((_, _, id)) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to resolve OAuth account for /v1/models");
+                return None;
+            }
         }
+    } else {
+        auth.0.account_id.clone()
     };
 
     let stale = {
         let cache = state.models_cache.lock().await;
         if let Some((fetched_at, cached)) = cache.get(&account_id) {
-            if !force_refresh && fetched_at.elapsed() < MODELS_CACHE_TTL {
+            let elapsed = fetched_at.elapsed();
+            if (!force_refresh && elapsed < max_age)
+                || (force_refresh && elapsed < crate::handlers::quota::MIN_FORCE_REFRESH_INTERVAL)
+            {
                 return Some(cached.clone());
             }
             Some(cached.clone())
@@ -153,33 +174,57 @@ pub(crate) async fn fetch_raw_upstream_models(
     let mut resolved_key = auth.0.clone();
     resolved_key.account_id = account_id.clone();
 
-    let req = Request::builder()
+    // Include `project` when already configured or discovered, matching
+    // `FetchAvailableModelsRequest`, without blocking on `loadCodeAssist`.
+    let body = match crate::handlers::quota::cached_project_id(state, &account_id).await {
+        Some(project) => json!({ "project": project }).to_string(),
+        None => "{}".to_string(),
+    };
+
+    let Ok(req) = Request::builder()
         .method(Method::POST)
         .uri("/v1internal:fetchAvailableModels")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
-        .ok()?;
+        .body(Body::from(body))
+    else {
+        return stale;
+    };
 
     let timeout = Duration::from_secs(state.config.upstream.connect_timeout_secs.clamp(1, 30));
-    let resp = tokio::time::timeout(
+    let resp = match tokio::time::timeout(
         timeout,
         forward::forward(State(state.clone()), AuthenticatedKey(resolved_key), req),
     )
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "fetchAvailableModels request failed");
+            return stale;
+        }
+        Err(_) => {
+            tracing::warn!("fetchAvailableModels timed out");
+            return stale;
+        }
+    };
 
     if !resp.status().is_success() {
         tracing::warn!(status = %resp.status(), "fetchAvailableModels returned non-2xx");
         return stale;
     }
 
-    let bytes = tokio::time::timeout(timeout, to_bytes(resp.into_body(), 2 * 1024 * 1024))
+    let bytes = match tokio::time::timeout(timeout, to_bytes(resp.into_body(), 2 * 1024 * 1024))
         .await
-        .ok()?
-        .ok()?;
-    let json_val: Value = serde_json::from_slice(&bytes).ok()?;
-    let models_map = json_val.get("models")?.as_object()?;
+    {
+        Ok(Ok(b)) => b,
+        _ => return stale,
+    };
+    let Ok(json_val) = serde_json::from_slice::<Value>(&bytes) else {
+        return stale;
+    };
+    let Some(models_map) = json_val.get("models").and_then(Value::as_object) else {
+        return stale;
+    };
 
     let mut entries: Vec<(String, Value)> = models_map
         .iter()

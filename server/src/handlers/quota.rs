@@ -12,8 +12,10 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const PLAN_CACHE_TTL: Duration = Duration::from_secs(300);
-const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(15);
+const PLAN_CACHE_TTL: Duration = Duration::from_secs(600);
+const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(60);
+const QUOTA_MODELS_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const MIN_FORCE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct GroupBucket {
@@ -175,7 +177,27 @@ pub async fn quota(
         Value::Null
     };
 
-    let account_plan = fetch_account_plan(&state, &auth, force_refresh).await;
+    // Resolve a wildcard key ("*") to one concrete account for the entire
+    // quota snapshot so plan, project ID, quota summary, and model fractions
+    // always come from the same Google account.
+    let resolved_auth = if !state.config.google.accounts.is_empty() && auth.0.account_id == "*" {
+        match state
+            .oauth
+            .get_token_with_generation(&auth.0.account_id)
+            .await
+        {
+            Ok((_, _, account_id)) => {
+                let mut k = auth.0.clone();
+                k.account_id = account_id;
+                AuthenticatedKey(k)
+            }
+            Err(_) => auth.clone(),
+        }
+    } else {
+        auth.clone()
+    };
+
+    let account_plan = fetch_account_plan(&state, &resolved_auth, force_refresh).await;
     let discovered_project = account_plan
         .as_ref()
         .and_then(|(_, _, proj)| proj.clone());
@@ -189,7 +211,7 @@ pub async fn quota(
 
     let summary_groups = fetch_quota_summary(
         &state,
-        &auth,
+        &resolved_auth,
         discovered_project.as_deref(),
         force_refresh,
     )
@@ -211,9 +233,14 @@ pub async fn quota(
     let mut models = serde_json::Map::new();
     let mut resets = serde_json::Map::new();
     if state.config.models.advertise.is_empty() {
-        let raw = crate::handlers::models::fetch_raw_upstream_models(&state, &auth, force_refresh)
-            .await
-            .unwrap_or_default();
+        let raw = crate::handlers::models::fetch_raw_upstream_models_with_max_age(
+            &state,
+            &resolved_auth,
+            QUOTA_MODELS_MAX_AGE,
+            force_refresh,
+        )
+        .await
+        .unwrap_or_default();
         let consolidated = crate::handlers::models::consolidate_models(&raw);
         for entry in raw.iter().chain(consolidated.iter()) {
             let Some(id) = entry.get("id").and_then(Value::as_str) else {
@@ -334,6 +361,144 @@ fn extract_account_plan(v: &Value) -> Option<(String, String, Option<String>)> {
     None
 }
 
+/// Non-blocking lookup of a concrete account's Cloud Code project ID from
+/// config or existing discovery caches. Never triggers a network call.
+pub(crate) async fn cached_project_id(state: &AppState, account_id: &str) -> Option<String> {
+    if let Some(configured) = state
+        .config
+        .google
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .map(|a| a.project_id.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(configured.to_string());
+    }
+    if let Some(id) = state.openai_projects.lock().await.get(account_id).cloned() {
+        return Some(id);
+    }
+    state
+        .account_plans
+        .lock()
+        .await
+        .get(account_id)
+        .and_then(|(_, (_, _, proj))| proj.clone())
+}
+
+fn configured_project_for_account<'a>(state: &'a AppState, account_id: &str) -> Option<&'a str> {
+    state
+        .config
+        .google
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .map(|a| a.project_id.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_load_code_assist_payload(state: &AppState, account_id: &str) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(project) = configured_project_for_account(state, account_id) {
+        obj.insert("cloudaicompanionProject".to_string(), json!(project));
+    }
+    obj.insert("metadata".to_string(), state.config.upstream.client_metadata());
+    Value::Object(obj)
+}
+
+async fn send_load_code_assist(
+    state: &AppState,
+    resolved_auth: &AuthenticatedKey,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<axum::response::Response, AppError> {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1internal:loadCodeAssist")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .map_err(|e| AppError::Internal(format!("failed to build loadCodeAssist request: {e}")))?;
+    tokio::time::timeout(
+        timeout,
+        forward::forward(State(state.clone()), resolved_auth.clone(), req),
+    )
+    .await
+    .map_err(|_| AppError::BadGateway("Cloud Code project discovery timed out".to_string()))?
+}
+
+/// Call `/v1internal:loadCodeAssist` with full `ClientMetadata`, falling back
+/// once to the minimal `{"metadata": {"ideType": "ANTIGRAVITY"}}` body if
+/// upstream rejects extended metadata with HTTP 400.
+async fn fetch_load_code_assist_json(
+    state: &AppState,
+    resolved_auth: &AuthenticatedKey,
+) -> Result<Value, AppError> {
+    let timeout = Duration::from_secs(state.config.upstream.connect_timeout_secs.clamp(1, 30));
+    let full_payload = build_load_code_assist_payload(state, &resolved_auth.0.account_id);
+    let mut resp = send_load_code_assist(state, resolved_auth, &full_payload, timeout).await?;
+
+    if resp.status() == StatusCode::BAD_REQUEST {
+        tracing::warn!(
+            account = %resolved_auth.0.account_id,
+            "loadCodeAssist rejected extended metadata with 400; retrying with minimal metadata"
+        );
+        let minimal = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
+        resp = send_load_code_assist(state, resolved_auth, &minimal, timeout).await?;
+    }
+
+    if !resp.status().is_success() {
+        return Err(AppError::BadGateway(format!(
+            "Cloud Code project discovery failed with HTTP {}",
+            resp.status()
+        )));
+    }
+    let bytes = tokio::time::timeout(timeout, to_bytes(resp.into_body(), 1024 * 1024))
+        .await
+        .map_err(|_| AppError::BadGateway("upstream response timed out".to_string()))?
+        .map_err(|e| AppError::BadGateway(format!("failed to read upstream response: {e}")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::BadGateway(format!("invalid project discovery response: {e}")))
+}
+
+/// Resolve and cache the Cloud Code project ID for a concrete account, sharing
+/// the discovery result across `/v1/chat/completions`, `/v1/quota`, and `/v1/models`.
+pub(crate) async fn discover_project_id(
+    state: &AppState,
+    resolved_auth: &AuthenticatedKey,
+) -> Result<String, AppError> {
+    let account_id = &resolved_auth.0.account_id;
+    if let Some(project) = cached_project_id(state, account_id).await {
+        return Ok(project);
+    }
+
+    let value = fetch_load_code_assist_json(state, resolved_auth).await?;
+    if let Some(plan) = extract_account_plan(&value) {
+        state
+            .account_plans
+            .lock()
+            .await
+            .insert(account_id.clone(), (Instant::now(), plan));
+    }
+
+    let project = value
+        .get("cloudaicompanionProject")
+        .and_then(|v| v.as_str().or_else(|| v.get("id").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            AppError::BadGateway(
+                "Cloud Code project ID unavailable; configure AG_GOOGLE_PROJECT_ID".to_string(),
+            )
+        })?
+        .to_string();
+    state
+        .openai_projects
+        .lock()
+        .await
+        .insert(account_id.clone(), project.clone());
+    Ok(project)
+}
+
 async fn fetch_account_plan(
     state: &AppState,
     auth: &AuthenticatedKey,
@@ -343,17 +508,24 @@ async fn fetch_account_plan(
         return None;
     }
 
-    let account_id = state
-        .oauth
-        .get_token_with_generation(&auth.0.account_id)
-        .await
-        .ok()?
-        .2;
+    let account_id = if auth.0.account_id == "*" {
+        state
+            .oauth
+            .get_token_with_generation(&auth.0.account_id)
+            .await
+            .ok()?
+            .2
+    } else {
+        auth.0.account_id.clone()
+    };
 
     let stale = {
         let cache = state.account_plans.lock().await;
         if let Some((fetched_at, cached)) = cache.get(&account_id) {
-            if !force_refresh && fetched_at.elapsed() < PLAN_CACHE_TTL {
+            let elapsed = fetched_at.elapsed();
+            if (!force_refresh && elapsed < PLAN_CACHE_TTL)
+                || (force_refresh && elapsed < MIN_FORCE_REFRESH_INTERVAL)
+            {
                 return Some(cached.clone());
             }
             Some(cached.clone())
@@ -364,37 +536,26 @@ async fn fetch_account_plan(
 
     let mut resolved_key = auth.0.clone();
     resolved_key.account_id = account_id.clone();
+    let resolved_auth = AuthenticatedKey(resolved_key);
 
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1internal:loadCodeAssist")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({ "metadata": { "ideType": "ANTIGRAVITY" } }).to_string(),
-        ))
-        .ok()?;
-
-    let timeout = Duration::from_secs(state.config.upstream.connect_timeout_secs.clamp(1, 30));
-    let resp = tokio::time::timeout(
-        timeout,
-        forward::forward(State(state.clone()), AuthenticatedKey(resolved_key), req),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    if !resp.status().is_success() {
-        tracing::warn!(status = %resp.status(), "loadCodeAssist returned non-2xx for /v1/quota");
+    let json_val = match fetch_load_code_assist_json(state, &resolved_auth).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "loadCodeAssist failed for /v1/quota");
+            return stale;
+        }
+    };
+    let Some(plan) = extract_account_plan(&json_val) else {
         return stale;
+    };
+
+    if let Some(proj) = plan.2.as_ref() {
+        state
+            .openai_projects
+            .lock()
+            .await
+            .insert(account_id.clone(), proj.clone());
     }
-
-    let bytes = tokio::time::timeout(timeout, to_bytes(resp.into_body(), 1024 * 1024))
-        .await
-        .ok()?
-        .ok()?;
-    let json_val: Value = serde_json::from_slice(&bytes).ok()?;
-    let plan = extract_account_plan(&json_val)?;
-
     let mut cache = state.account_plans.lock().await;
     cache.insert(account_id, (Instant::now(), plan.clone()));
     Some(plan)
@@ -410,17 +571,24 @@ async fn fetch_quota_summary(
         return None;
     }
 
-    let account_id = state
-        .oauth
-        .get_token_with_generation(&auth.0.account_id)
-        .await
-        .ok()?
-        .2;
+    let account_id = if auth.0.account_id == "*" {
+        state
+            .oauth
+            .get_token_with_generation(&auth.0.account_id)
+            .await
+            .ok()?
+            .2
+    } else {
+        auth.0.account_id.clone()
+    };
 
     let stale = {
         let cache = state.quota_summary_cache.lock().await;
         if let Some((fetched_at, cached)) = cache.get(&account_id) {
-            if !force_refresh && fetched_at.elapsed() < SUMMARY_CACHE_TTL {
+            let elapsed = fetched_at.elapsed();
+            if (!force_refresh && elapsed < SUMMARY_CACHE_TTL)
+                || (force_refresh && elapsed < MIN_FORCE_REFRESH_INTERVAL)
+            {
                 return Some(cached.clone());
             }
             Some(cached.clone())
@@ -429,16 +597,9 @@ async fn fetch_quota_summary(
         }
     };
 
-    let configured_project = state
-        .config
-        .google
-        .accounts
-        .iter()
-        .find(|a| a.id == account_id)
-        .map(|a| a.project_id.trim())
-        .filter(|s| !s.is_empty());
-
-    let project = configured_project.or(discovered_project);
+    let project = configured_project_for_account(state, &account_id)
+        .map(str::to_string)
+        .or_else(|| discovered_project.map(str::to_string));
     let body = match project {
         Some(p) => json!({ "project": p }).to_string(),
         None => "{}".to_string(),
@@ -455,23 +616,27 @@ async fn fetch_quota_summary(
         .ok()?;
 
     let timeout = Duration::from_secs(state.config.upstream.connect_timeout_secs.clamp(1, 30));
-    let resp = tokio::time::timeout(
+    let resp = match tokio::time::timeout(
         timeout,
         forward::forward(State(state.clone()), AuthenticatedKey(resolved_key), req),
     )
     .await
-    .ok()?
-    .ok()?;
+    {
+        Ok(Ok(r)) => r,
+        _ => return stale,
+    };
 
     if !resp.status().is_success() {
         return stale;
     }
 
-    let bytes = tokio::time::timeout(timeout, to_bytes(resp.into_body(), 1024 * 1024))
-        .await
-        .ok()?
-        .ok()?;
-    let json_val: Value = serde_json::from_slice(&bytes).ok()?;
+    let bytes = match tokio::time::timeout(timeout, to_bytes(resp.into_body(), 1024 * 1024)).await {
+        Ok(Ok(b)) => b,
+        _ => return stale,
+    };
+    let Ok(json_val) = serde_json::from_slice::<Value>(&bytes) else {
+        return stale;
+    };
     if json_val.get("groups").and_then(Value::as_array).is_none() {
         return stale;
     }

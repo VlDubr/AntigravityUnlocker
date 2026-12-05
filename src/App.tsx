@@ -320,7 +320,11 @@ const LS_CUSTOM_EXE_V2_KEY = 'ag_custom_exe_v2';
 const LS_CUSTOM_DB_V2_KEY = 'ag_custom_db_v2';
 const LS_CUSTOM_EXE_CLI_KEY = 'ag_custom_exe_cli';
 
-const DEFAULT_SERVER_URL = (import.meta as any).env?.VITE_SERVER_URL || 'https://api.antigravity.dev';
+const DEFAULT_SERVER_URL = ((import.meta as any).env?.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
+
+function isValidServerUrl(url: string): boolean {
+  return /^https?:\/\/[^/\s]+/i.test(url.trim());
+}
 
 // ─── Model Display Helpers ────────────────────────────────────────
 
@@ -691,6 +695,8 @@ export default function App() {
   };
 
   const checkUpdates = async (silent = false) => {
+    const serverBase = serverUrl.trim().replace(/\/+$/, '');
+    if (!isValidServerUrl(serverBase)) return;
     if (!silent) {
       setCheckingUpdates(true);
       setUpdateError('');
@@ -702,7 +708,7 @@ export default function App() {
         const tauriOs = await invoke<string>('get_platform_info');
         if (tauriOs) os = tauriOs;
       } catch { /* fallback to getOS() */ }
-      const res = await rustFetch(`${serverUrl}/v1/client-update?platform=${os}`);
+      const res = await rustFetch(`${serverBase}/v1/client-update?platform=${os}`);
       if (!res.ok) {
         throw new Error(`Failed to check updates: ${res.status}`);
       }
@@ -742,6 +748,7 @@ export default function App() {
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [ping, setPing] = useState<number | null>(null);
   const pingHistoryRef = useRef<number[]>([]);
+  const lastQuotaFetchRef = useRef<number>(0);
   const [proxyRunning, setProxyRunning] = useState(false);
   const [stoppingProxy, setStoppingProxy] = useState(false);
   const [tier, setTier] = useState<number | null>(null);
@@ -750,24 +757,7 @@ export default function App() {
   // ─── Load saved state ────────────────────────────────────────────
 
   useEffect(() => {
-    let savedToken = localStorage.getItem(LS_TOKEN_KEY);
-    invoke<string>('get_saved_token').then(diskToken => {
-      const activeToken = diskToken || savedToken;
-      if (activeToken) {
-        setToken(activeToken);
-        validateToken(activeToken, url);
-      } else {
-        checkServerHealth(url);
-      }
-    }).catch(() => {
-      if (savedToken) {
-        setToken(savedToken);
-        validateToken(savedToken, url);
-      } else {
-        checkServerHealth(url);
-      }
-    });
-    const savedServer = localStorage.getItem(LS_SERVER_KEY) || DEFAULT_SERVER_URL;
+    const savedServer = (localStorage.getItem(LS_SERVER_KEY) || DEFAULT_SERVER_URL).trim().replace(/\/+$/, '');
     const savedIdeType = localStorage.getItem(LS_IDE_TYPE_KEY);
     const savedExePathLegacy = localStorage.getItem('ag_custom_exe') || '';
     const savedDbPathLegacy = localStorage.getItem('ag_custom_db') || '';
@@ -785,18 +775,37 @@ export default function App() {
     setCustomExePathV2(savedExePathV2);
     setCustomDbPathV2(savedDbPathV2);
     setCustomExePathCli(savedExePathCli);
-    
-    const url = savedServer || DEFAULT_SERVER_URL;
-    
-    // Token loading handled via disk/localStorage above
+
+    const savedToken = localStorage.getItem(LS_TOKEN_KEY);
+    const handleResolvedToken = (activeToken: string | null) => {
+      if (activeToken) {
+        setToken(activeToken);
+        if (isValidServerUrl(savedServer)) {
+          validateToken(activeToken, savedServer);
+        }
+      } else if (isValidServerUrl(savedServer)) {
+        checkServerHealth(savedServer);
+      }
+    };
+
+    invoke<string>('get_saved_token')
+      .then(diskToken => handleResolvedToken(diskToken || savedToken))
+      .catch(() => handleResolvedToken(savedToken));
   }, []);
 
   // ─── Server Health Check ─────────────────────────────────────────
 
   const checkServerHealth = useCallback(async (url: string) => {
+    const serverBase = url.trim().replace(/\/+$/, '');
+    if (!isValidServerUrl(serverBase)) {
+      pingHistoryRef.current = [];
+      setPing(null);
+      setServerOnline(null);
+      return;
+    }
     const startTime = performance.now();
     try {
-      const res = await rustFetch(`${url}/health`, { 
+      const res = await rustFetch(`${serverBase}/health`, { 
         method: 'GET',
       });
       const endTime = performance.now();
@@ -823,8 +832,8 @@ export default function App() {
   // ─── Token Validation via /v1/models ─────────────────────────────
 
   const validateToken = useCallback(async (tokenToUse: string, url?: string, forceRefresh = false) => {
-    const serverBase = url || serverUrl;
-    if (!tokenToUse) return;
+    const serverBase = (url ?? serverUrl).trim().replace(/\/+$/, '');
+    if (!tokenToUse || !isValidServerUrl(serverBase)) return;
     
     setLoading(true);
     setError('');
@@ -856,6 +865,7 @@ export default function App() {
             headers: { 'Authorization': `Bearer ${tokenToUse}` },
           });
           if (qRes.ok) {
+            lastQuotaFetchRef.current = Date.now();
             const qData = await qRes.json();
             setTotalCredits(qData.total_credits);
             setExpiresAt(qData.expires_at || null);
@@ -917,7 +927,11 @@ export default function App() {
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = serverUrl.replace(/\/+$/, '');
+    const trimmed = serverUrl.trim().replace(/\/+$/, '');
+    if (!isValidServerUrl(trimmed)) {
+      setError(lang === 'ru' ? 'Укажите корректный URL сервера (http:// или https://).' : 'Enter a valid server URL (http:// or https://).');
+      return;
+    }
     setServerUrl(trimmed);
     localStorage.setItem(LS_SERVER_KEY, trimmed);
     validateToken(token, trimmed);
@@ -925,6 +939,10 @@ export default function App() {
 
   const handleLogout = () => {
     localStorage.removeItem(LS_TOKEN_KEY);
+    invoke('clear_saved_token').catch(() => {});
+    invoke('stop_proxy').catch(() => {});
+    setProxyRunning(false);
+    setLaunchedTools({});
     setToken('');
     setConnected(false);
     setModels([]);
@@ -992,15 +1010,21 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // Poll quota
+  // Poll quota (60s cadence, paused while window is hidden; refresh on resume if stale)
   useEffect(() => {
-    if (!connected || !token) return;
+    const serverBase = serverUrl.trim().replace(/\/+$/, '');
+    if (!connected || !token || !isValidServerUrl(serverBase)) return;
+    const QUOTA_POLL_MS = 60_000;
+    let inFlight = false;
     const fetchQuota = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
       try {
-        const qRes = await rustFetch(`${serverUrl}/v1/quota`, {
+        const qRes = await rustFetch(`${serverBase}/v1/quota`, {
           headers: { 'Authorization': `Bearer ${token}` },
         });
         if (qRes.ok) {
+          lastQuotaFetchRef.current = Date.now();
           const qData = await qRes.json();
           setTotalCredits(qData.total_credits);
           setExpiresAt(qData.expires_at || null);
@@ -1013,23 +1037,49 @@ export default function App() {
         }
       } catch {
         // Keep last known quota on transient poll errors instead of faking 100%.
+      } finally {
+        inFlight = false;
       }
     };
-    const interval = setInterval(fetchQuota, 10000);
-    return () => clearInterval(interval);
+    const maybeRefreshOnResume = () => {
+      if (!document.hidden && Date.now() - lastQuotaFetchRef.current >= QUOTA_POLL_MS) {
+        fetchQuota();
+      }
+    };
+    const interval = setInterval(fetchQuota, QUOTA_POLL_MS);
+    document.addEventListener('visibilitychange', maybeRefreshOnResume);
+    window.addEventListener('focus', maybeRefreshOnResume);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', maybeRefreshOnResume);
+      window.removeEventListener('focus', maybeRefreshOnResume);
+    };
   }, [connected, token, serverUrl]);
 
-  // Poll server health / ping every 5 seconds
+  // Poll server health / ping every 15 seconds (paused while hidden)
   useEffect(() => {
+    if (!isValidServerUrl(serverUrl)) {
+      pingHistoryRef.current = [];
+      setPing(null);
+      setServerOnline(null);
+      return;
+    }
     checkServerHealth(serverUrl);
     const interval = setInterval(() => {
-      checkServerHealth(serverUrl);
-    }, 5000);
+      if (!document.hidden) {
+        checkServerHealth(serverUrl);
+      }
+    }, 15_000);
     return () => clearInterval(interval);
   }, [serverUrl, checkServerHealth]);
 
   const handleSaveServerUrl = () => {
-    const trimmed = serverUrl.replace(/\/+$/, '');
+    const trimmed = serverUrl.trim().replace(/\/+$/, '');
+    if (!isValidServerUrl(trimmed)) {
+      setError(lang === 'ru' ? 'Укажите корректный URL сервера (http:// или https://).' : 'Enter a valid server URL (http:// or https://).');
+      return;
+    }
+    const previousServer = (localStorage.getItem(LS_SERVER_KEY) || '').trim().replace(/\/+$/, '');
     setServerUrl(trimmed);
     localStorage.setItem(LS_SERVER_KEY, trimmed);
     localStorage.setItem(LS_IDE_TYPE_KEY, ideType);
@@ -1038,6 +1088,11 @@ export default function App() {
     localStorage.setItem(LS_CUSTOM_EXE_V2_KEY, customExePathV2);
     localStorage.setItem(LS_CUSTOM_DB_V2_KEY, customDbPathV2);
     setShowSettings(false);
+    if (previousServer && previousServer !== trimmed && proxyRunning) {
+      invoke('stop_proxy').catch(() => {});
+      setProxyRunning(false);
+      setLaunchedTools({});
+    }
     checkServerHealth(trimmed);
     if (token && connected) {
       validateToken(token, trimmed);
@@ -1287,9 +1342,11 @@ export default function App() {
                   value={serverUrl}
                   onChange={(e) => setServerUrl(e.target.value)}
                   onBlur={() => {
-                    const trimmed = serverUrl.replace(/\/+$/, '');
+                    const trimmed = serverUrl.trim().replace(/\/+$/, '');
                     setServerUrl(trimmed);
-                    localStorage.setItem(LS_SERVER_KEY, trimmed);
+                    if (isValidServerUrl(trimmed)) {
+                      localStorage.setItem(LS_SERVER_KEY, trimmed);
+                    }
                   }}
                   className="block w-full pl-11 pr-4 py-3 bg-black/40 border border-white/10 rounded-xl text-white placeholder-gray-500 focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500/50 transition-all outline-none text-sm"
                   placeholder={lang === "ru" ? "http://сервер:8045" : "http://server:8045"}

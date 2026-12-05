@@ -403,9 +403,9 @@ client IP mainly changes what IP fingerprint the upstream observes.
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET | `/health` | none | liveness probe; `{"status":"ok"}` |
-| GET | `/v1/models` | Bearer key | OpenAI-style model list (`object:"list"`, `data[]`) fetched from `fetchAvailableModels` (15s cache, `?refresh=1`) with reasoning-effort variants consolidated |
+| GET | `/v1/models` | Bearer key | OpenAI-style model list (`object:"list"`, `data[]`) fetched from `fetchAvailableModels` (300s cache, `?refresh=1` debounced 10s) with reasoning-effort variants consolidated |
 | POST | `/v1/chat/completions` | Bearer key | OpenAI-style text chat, tool calls, and `reasoning_effort` variant routing when `[openai] enabled = true`; otherwise passthrough |
-| GET | `/v1/quota` | Bearer key | quota snapshot: `plan_name`/`tier_id` from `loadCodeAssist`, `models`/`resets` and `quota_groups` (5h + weekly) from `retrieveUserQuotaSummary` (`?refresh=1`) |
+| GET | `/v1/quota` | Bearer key | quota snapshot: `plan_name`/`tier_id` from `loadCodeAssist` (600s cache), `models`/`resets` and `quota_groups` (5h + weekly) from `retrieveUserQuotaSummary` (60s cache, `?refresh=1` debounced 10s) |
 | POST | `/v1/quota/config` | Bearer key | body `{"enable_credit_overages": bool}`; flips the flag (persisted to `state_file`) |
 | GET | `/v1/client-update?platform=...` | none | update manifest; empty `version` when unconfigured; `platform=macos` normalizes to `mac-arm` |
 | GET | `/v1/client-update/download/{asset_id}` | none | streamed update asset; unknown id → 404 |

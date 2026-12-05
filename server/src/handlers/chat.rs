@@ -42,7 +42,7 @@ pub async fn completions(
         err
     })?;
 
-    let session_id = derive_session_id(
+    let (session_id, conv_uuid) = derive_session_identity(
         &auth.0.key,
         converted.prompt_cache_key.as_deref(),
         converted.first_user_message.as_deref(),
@@ -59,7 +59,7 @@ pub async fn completions(
     let mut resolved_key = auth.0;
     resolved_key.account_id = account_id;
     let auth = AuthenticatedKey(resolved_key);
-    let project = project_id(&state, &auth).await?;
+    let project = crate::handlers::quota::discover_project_id(&state, &auth).await?;
     let raw_models = crate::handlers::models::fetch_raw_upstream_models(&state, &auth, false)
         .await
         .unwrap_or_default();
@@ -78,6 +78,8 @@ pub async fn completions(
     );
 
     let id = random_id();
+    let req_uuid = random_uuid_v4();
+    let user_prompt_id = random_uuid_v4();
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| AppError::Internal(format!("system clock is before Unix epoch: {e}")))?
@@ -99,7 +101,8 @@ pub async fn completions(
         "project": project,
         "model": upstream_model,
         "userAgent": "antigravity",
-        "requestId": format!("agent-{id}"),
+        "requestId": format!("{conv_uuid}/{req_uuid}"),
+        "userPromptId": user_prompt_id,
         "requestType": "agent",
         "request": native_request,
     });
@@ -179,12 +182,16 @@ pub async fn completions(
     }
 }
 
-fn derive_session_id(
+/// Derive a stable native-format `(sessionId, conversationUuid)` pair for a
+/// conversation. `sessionId` matches Antigravity's `ccpa.HashSessionID` wire
+/// shape (signed base-10 64-bit integer string), while `conversationUuid`
+/// provides a deterministic UUID prefix for `requestId`.
+fn derive_session_identity(
     client_key: &str,
     prompt_cache_key: Option<&str>,
     first_user_message: Option<&str>,
     native_request: &Value,
-) -> String {
+) -> (String, String) {
     let mut input = Vec::new();
     let mut push_part = |bytes: &[u8]| {
         input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -218,12 +225,33 @@ fn derive_session_id(
         push_part(first_turn.as_bytes());
     }
     let digest = sha256(&input);
-    let mut hex = String::with_capacity(32);
-    for byte in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    format!("session-{hex}")
+    let session_num = i64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let mut uuid_bytes = [0u8; 16];
+    uuid_bytes.copy_from_slice(&digest[16..32]);
+    uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x50;
+    uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
+    (session_num.to_string(), format_uuid(&uuid_bytes))
+}
+
+fn format_uuid(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn random_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid(&bytes)
 }
 
 fn log_chat_usage(model: &str, session_id: &str, stream: bool, usage: Option<&Value>) {
@@ -357,65 +385,6 @@ async fn call_native(
         .body(Body::from(payload.to_string()))
         .map_err(|e| AppError::Internal(format!("failed to build upstream request: {e}")))?;
     forward::forward(State(state.clone()), auth, req).await
-}
-
-async fn project_id(state: &AppState, auth: &AuthenticatedKey) -> Result<String, AppError> {
-    let configured = state
-        .config
-        .google
-        .accounts
-        .iter()
-        .find(|account| account.id == auth.0.account_id)
-        .map(|account| account.project_id.trim())
-        .filter(|id| !id.is_empty());
-    if let Some(id) = configured {
-        return Ok(id.to_string());
-    }
-
-    let mut cache = state.openai_projects.lock().await;
-    if let Some(id) = cache.get(&auth.0.account_id) {
-        return Ok(id.clone());
-    }
-
-    let payload = json!({
-        "metadata": {
-            "ideType": "ANTIGRAVITY"
-        }
-    });
-    let timeout = Duration::from_secs(state.config.upstream.connect_timeout_secs.max(1).min(30));
-    let response = tokio::time::timeout(
-        timeout,
-        call_native(
-            state,
-            AuthenticatedKey(auth.0.clone()),
-            "/v1internal:loadCodeAssist",
-            &payload,
-        ),
-    )
-    .await
-    .map_err(|_| AppError::BadGateway("Cloud Code project discovery timed out".to_string()))??;
-    if !response.status().is_success() {
-        return Err(AppError::BadGateway(format!(
-            "Cloud Code project discovery failed with HTTP {}",
-            response.status()
-        )));
-    }
-    let bytes = read_body(response.into_body(), 1024 * 1024, timeout.as_secs()).await?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::BadGateway(format!("invalid project discovery response: {e}")))?;
-    let project = value
-        .get("cloudaicompanionProject")
-        .and_then(|v| v.as_str().or_else(|| v.get("id").and_then(Value::as_str)))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            AppError::BadGateway(
-                "Cloud Code project ID unavailable; configure AG_GOOGLE_PROJECT_ID".to_string(),
-            )
-        })?;
-    let project = project.to_string();
-    cache.insert(auth.0.account_id.clone(), project.clone());
-    Ok(project)
 }
 
 async fn read_body(body: Body, limit: usize, timeout_secs: u64) -> Result<Bytes, AppError> {
@@ -846,16 +815,29 @@ mod tests {
             ]
         });
 
-        let id1 = derive_session_id("key-a", None, Some("[\"Start task\"]"), &turn1);
-        let id2 = derive_session_id("key-a", None, Some("[\"Start task\"]"), &turn2);
-        let id_other_chat = derive_session_id("key-a", None, Some("[\"Different task\"]"), &other_chat);
-        let id_other_key = derive_session_id("key-b", None, Some("[\"Start task\"]"), &turn1);
+        let (id1, conv1) = derive_session_identity("key-a", None, Some("[\"Start task\"]"), &turn1);
+        let (id2, conv2) = derive_session_identity("key-a", None, Some("[\"Start task\"]"), &turn2);
+        let (id_other_chat, conv_other_chat) =
+            derive_session_identity("key-a", None, Some("[\"Different task\"]"), &other_chat);
+        let (id_other_key, _) =
+            derive_session_identity("key-b", None, Some("[\"Start task\"]"), &turn1);
 
-        assert!(id1.starts_with("session-"));
-        assert_eq!(id1.len(), "session-".len() + 32);
+        assert!(
+            id1.parse::<i64>().is_ok(),
+            "sessionId must be a signed base-10 int64 string, got {id1}"
+        );
+        assert_eq!(conv1.len(), 36);
+        assert_eq!(conv1.as_bytes()[14], b'5');
         assert_eq!(id1, id2, "multi-turn conversation must keep same sessionId");
+        assert_eq!(conv1, conv2, "multi-turn conversation must keep same conv UUID");
         assert_ne!(id1, id_other_chat);
+        assert_ne!(conv1, conv_other_chat);
         assert_ne!(id1, id_other_key);
+
+        let v4 = random_uuid_v4();
+        assert_eq!(v4.len(), 36);
+        assert_eq!(v4.as_bytes()[14], b'4');
+        assert_ne!(v4, random_uuid_v4());
 
         // Appending a second adjacent user message still preserves sessionId
         // because conversion captures the first user message before turn merging.
@@ -873,13 +855,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            derive_session_id(
+            derive_session_identity(
                 "key-a",
                 None,
                 single_user.first_user_message.as_deref(),
                 &single_user.request
             ),
-            derive_session_id(
+            derive_session_identity(
                 "key-a",
                 None,
                 two_users.first_user_message.as_deref(),
@@ -888,9 +870,12 @@ mod tests {
         );
 
         // Explicit prompt_cache_key overrides message prefix.
-        let explicit1 = derive_session_id("key-a", Some("conv-42"), Some("[\"Start task\"]"), &turn1);
-        let explicit2 = derive_session_id("key-a", Some("conv-42"), Some("[\"Different task\"]"), &other_chat);
-        let explicit_other_key = derive_session_id("key-b", Some("conv-42"), Some("[\"Start task\"]"), &turn1);
+        let (explicit1, _) =
+            derive_session_identity("key-a", Some("conv-42"), Some("[\"Start task\"]"), &turn1);
+        let (explicit2, _) =
+            derive_session_identity("key-a", Some("conv-42"), Some("[\"Different task\"]"), &other_chat);
+        let (explicit_other_key, _) =
+            derive_session_identity("key-b", Some("conv-42"), Some("[\"Start task\"]"), &turn1);
         assert_eq!(explicit1, explicit2);
         assert_ne!(explicit1, id1);
         assert_ne!(explicit1, explicit_other_key);

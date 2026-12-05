@@ -49,7 +49,10 @@ connect_timeout_secs = 15
 stream_idle_timeout_secs = 300
 # Antigravity Hub identity required for personal free-tier discovery.
 # Override only to match a newer installed Hub version.
-user_agent = "antigravity/hub/2.35.0 (aidev_client; os_type=windows; arch=amd64)"
+user_agent = "antigravity/hub/2.37.0 (aidev_client; os_type=windows; arch=amd64)"
+# Preserve incoming `antigravity/...` User-Agent headers from native IDEs.
+# Default false keeps a uniform OS/version profile on shared upstream accounts.
+preserve_client_user_agent = false
 # Extra headers attached to every upstream request.
 # [upstream.extra_headers]
 # X-Example = "value"

@@ -183,6 +183,10 @@ pub struct UpstreamConfig {
     pub connect_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
     pub user_agent: String,
+    /// When true, preserve an incoming client `User-Agent` that starts with
+    /// `antigravity/` instead of replacing it with `upstream.user_agent`.
+    /// Default false keeps a uniform OS/version profile per upstream account.
+    pub preserve_client_user_agent: bool,
     pub extra_headers: HashMap<String, String>,
 }
 
@@ -194,10 +198,61 @@ impl Default for UpstreamConfig {
             passthrough_unknown_v1: true,
             connect_timeout_secs: 15,
             stream_idle_timeout_secs: 300,
-            user_agent: "antigravity/hub/2.35.0 (aidev_client; os_type=windows; arch=amd64)"
+            user_agent: "antigravity/hub/2.37.0 (aidev_client; os_type=windows; arch=amd64)"
                 .to_string(),
+            preserve_client_user_agent: false,
             extra_headers: HashMap::new(),
         }
+    }
+}
+
+impl UpstreamConfig {
+    /// Derive `ClientMetadata` for `/v1internal:loadCodeAssist` from the
+    /// configured `user_agent` so `ideVersion` and `platform` never drift
+    /// from the HTTP `User-Agent` header.
+    pub fn client_metadata(&self) -> serde_json::Value {
+        let mut meta = serde_json::Map::new();
+        meta.insert("ideType".to_string(), serde_json::json!("ANTIGRAVITY"));
+        if let Some(ver) = parse_ua_version(&self.user_agent) {
+            meta.insert("ideVersion".to_string(), serde_json::json!(ver));
+        }
+        meta.insert(
+            "platform".to_string(),
+            serde_json::json!(parse_ua_platform(&self.user_agent)),
+        );
+        meta.insert("pluginType".to_string(), serde_json::json!("GEMINI"));
+        meta.insert("ideName".to_string(), serde_json::json!("antigravity"));
+        serde_json::Value::Object(meta)
+    }
+}
+
+fn parse_ua_version(ua: &str) -> Option<&str> {
+    let head = ua.split_whitespace().next()?;
+    let ver = head.rsplit('/').next()?;
+    let has_digit = ver.bytes().any(|b| b.is_ascii_digit());
+    let valid_chars = ver
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    (has_digit && valid_chars).then_some(ver)
+}
+
+fn parse_ua_platform(ua: &str) -> &'static str {
+    let lower = ua.to_ascii_lowercase();
+    let is_arm64 = lower.contains("arch=arm64") || lower.contains("arch=aarch64");
+    if lower.contains("os_type=darwin") || lower.contains("os_type=macos") {
+        if is_arm64 {
+            "DARWIN_ARM64"
+        } else {
+            "DARWIN_AMD64"
+        }
+    } else if lower.contains("os_type=linux") {
+        if is_arm64 {
+            "LINUX_ARM64"
+        } else {
+            "LINUX_AMD64"
+        }
+    } else {
+        "WINDOWS_AMD64"
     }
 }
 
@@ -599,6 +654,28 @@ client_id = "cid"
         assert!(cfg.google.accounts.is_empty());
         assert!(cfg.google.client_id.is_empty());
         assert!(cfg.upstream.extra_headers.is_empty());
+        assert!(!cfg.upstream.preserve_client_user_agent);
         assert_eq!(cfg.effective_advertise().len(), default_model_ids().len());
+    }
+
+    #[test]
+    fn client_metadata_tracks_configured_user_agent() {
+        let mut cfg = UpstreamConfig::default();
+        let meta = cfg.client_metadata();
+        assert_eq!(meta["ideType"], "ANTIGRAVITY");
+        assert_eq!(meta["ideVersion"], "2.37.0");
+        assert_eq!(meta["platform"], "WINDOWS_AMD64");
+        assert_eq!(meta["pluginType"], "GEMINI");
+        assert_eq!(meta["ideName"], "antigravity");
+
+        cfg.user_agent =
+            "antigravity/hub/2.39.1 (aidev_client; os_type=darwin; arch=arm64)".to_string();
+        let meta = cfg.client_metadata();
+        assert_eq!(meta["ideVersion"], "2.39.1");
+        assert_eq!(meta["platform"], "DARWIN_ARM64");
+
+        cfg.user_agent =
+            "antigravity/hub/2.37.0 (aidev_client; os_type=linux; arch=amd64)".to_string();
+        assert_eq!(cfg.client_metadata()["platform"], "LINUX_AMD64");
     }
 }
